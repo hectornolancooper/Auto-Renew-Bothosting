@@ -1,145 +1,214 @@
 
-name: Auto Renew Bot-hosting
+name: Bot Hosting Auto Renew
 
 on:
-  schedule:
-    - cron: '0 1 */2 * *' # UTC 01:00，北京时间每月隔日09:00
   workflow_dispatch:
+  schedule:
+    # 每天北京时间上午 9:00 运行
+    # GitHub Actions cron 使用 UTC，需减去 8 小时
+    - cron: "0 1 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bot-hosting-renew
+  cancel-in-progress: false
 
 jobs:
-  Renew-bot:
+  renew:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
 
-    permissions:
-      actions: write
-      contents: read
+    env:
+      EMAIL: ${{ secrets.EMAIL }}
+      PASSWORD: ${{ secrets.PASSWORD }}
+
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+
+      NODE_LINK: ${{ secrets.NODE_LINK }}
+
+      IS_PROXY: "true"
+      PROXY_SERVER: "socks5://127.0.0.1:1080"
+      HEADLESS: "false"
+
+      PYTHONUNBUFFERED: "1"
 
     steps:
-      # 1. 获取仓库代码
-      - name: 📥 下载仓库代码
-        uses: actions/checkout@v6
+      # ==========================================
+      # 1. 获取 GitHub 仓库代码
+      # ==========================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
+      # ==========================================
       # 2. 设置 Python
-      - name: ⚙ 设置 Python
-        uses: actions/setup-python@v6
+      # ==========================================
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
+          cache: "pip"
 
-      # 3. 安装依赖
-      - name: 🛠️ 安装系统依赖和 Python 依赖
+      # ==========================================
+      # 3. 安装系统依赖
+      # ==========================================
+      - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             xvfb \
-            x11-utils \
-            xdotool \
-            scrot \
-            fonts-noto-cjk \
-            jq \
             wget \
-            curl
+            curl \
+            unzip \
+            fonts-liberation \
+            libnss3 \
+            libatk-bridge2.0-0 \
+            libgtk-3-0 \
+            libgbm1 \
+            libasound2t64
 
+      # ==========================================
+      # 4. 安装 Python 依赖
+      # ==========================================
+      - name: Install Python dependencies
+        run: |
           python -m pip install --upgrade pip
           pip install seleniumbase requests
 
-          seleniumbase install chromedriver
-
-      # 4. 启动 sing-box 代理
-      - name: ⚙ 设置代理 (sing-box)
-        env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
+      # ==========================================
+      # 5. 检查必要的 Secrets
+      # ==========================================
+      - name: Check environment
         run: |
-          if [ -z "$NODE_LINK" ]; then
-            echo "❌ 未配置 NODE_LINK"
+          echo "========== 环境检查 =========="
+
+          if [ -z "$EMAIL" ]; then
+            echo "❌ EMAIL 未配置"
             exit 1
           fi
 
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+          if [ -z "$PASSWORD" ]; then
+            echo "❌ PASSWORD 未配置"
+            exit 1
+          fi
 
-      # 5. 检查代理
-      - name: 🔍 检查代理连接
+          echo "✅ EMAIL 已配置"
+          echo "✅ PASSWORD 已配置"
+
+          if [ -n "$TG_BOT_TOKEN" ]; then
+            echo "✅ Telegram Bot Token 已配置"
+          else
+            echo "⚠️ Telegram Bot Token 未配置"
+          fi
+
+          if [ -n "$TG_CHAT_ID" ]; then
+            echo "✅ Telegram Chat ID 已配置"
+          else
+            echo "⚠️ Telegram Chat ID 未配置"
+          fi
+
+          echo "IS_PROXY: $IS_PROXY"
+          echo "PROXY_SERVER: $PROXY_SERVER"
+          echo "HEADLESS: $HEADLESS"
+
+      # ==========================================
+      # 6. 启动 sing-box 代理
+      # ==========================================
+      # 如果你的仓库已经有 sing-box 启动步骤，
+      # 请保留原来的节点配置和启动命令。
+      # 这里不虚构节点配置文件。
+      #
+      # 如果代理已由其他步骤启动，请删除此注释区域，
+      # 保留你原来的代理启动步骤。
+      # ==========================================
+
+      # ==========================================
+      # 7. 验证代理端口
+      # ==========================================
+      - name: Check proxy port
+        if: env.IS_PROXY == 'true'
         run: |
-          echo "===== sing-box 进程 ====="
-          pgrep -a sing-box || true
+          echo "========== 代理端口检查 =========="
 
-          echo "===== 本地1080端口 ====="
-          ss -lntup | grep 1080 || true
+          for i in {1..15}; do
+            if timeout 2 bash -c '</dev/tcp/127.0.0.1/1080' 2>/dev/null; then
+              echo "✅ SOCKS5 代理端口 1080 已启动"
+              exit 0
+            fi
 
-          echo "===== SOCKS5代理测试 ====="
-          curl -sS --connect-timeout 10 \
+            echo "等待代理启动... ($i/15)"
+            sleep 2
+          done
+
+          echo "❌ 代理端口 1080 未启动"
+          exit 1
+
+      # ==========================================
+      # 8. 验证实际执行的 app.py
+      # ==========================================
+      - name: Verify app.py
+        run: |
+          echo "========== 工作目录 =========="
+          pwd
+
+          echo "========== Git 提交版本 =========="
+          git rev-parse HEAD
+
+          echo "========== 当前分支 =========="
+          git branch --show-current
+
+          echo "========== app.py 文件路径 =========="
+          realpath app.py
+
+          echo "========== app.py 文件校验 =========="
+          sha256sum app.py
+
+          echo "========== login 函数数量 =========="
+          grep -n '^def login(sb):' app.py || true
+
+          echo "========== 邮箱登录函数 =========="
+          grep -n 'click_continue_with_email' app.py || true
+
+          echo "========== 登录流程标记 =========="
+          grep -n '邮箱填写完成\|点击 Continue with email\|等待密码输入框\|APP_LOGIN_V2' app.py || true
+
+          echo "========== Python 语法检查 =========="
+          python -m py_compile app.py
+
+          echo "✅ app.py 检查通过"
+
+      # ==========================================
+      # 9. 检查代理出口 IP
+      # ==========================================
+      - name: Check proxy IP
+        if: env.IS_PROXY == 'true'
+        run: |
+          echo "========== 代理出口 IP =========="
+
+          curl -sS \
+            --connect-timeout 10 \
             --max-time 20 \
-            --proxy socks5h://127.0.0.1:1080 \
-            https://api.ip.sb/ip
+            --socks5-hostname 127.0.0.1:1080 \
+            https://api.ipify.org || true
 
           echo ""
 
-      # 6. 检查 Python 文件
-      - name: 🔍 检查 Python 脚本
+      # ==========================================
+      # 10. 执行自动续期脚本
+      # ==========================================
+      - name: Run script
         run: |
-          echo "===== 当前目录 ====="
-          pwd
+          echo "========== 开始执行 app.py =========="
+          xvfb-run --auto-servernum python3 -u app.py
 
-          echo "===== app.py 文件 ====="
-          ls -lh app.py
-
-          echo "===== DOM 诊断函数 ====="
-          grep -n "diagnose_billing_page" app.py || true
-
-          echo "===== Python 语法检查 ====="
-          python3 -m py_compile app.py
-
-          echo "✅ Python 检查通过"
-
-      # 7. 运行自动续期程序
-      - name: 🚀 运行续期脚本
-        env:
-          EMAIL: ${{ secrets.EMAIL }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-
-          IS_PROXY: "true"
-          PROXY_SERVER: "socks5://127.0.0.1:1080"
-
-          HEADLESS: "false"
-
-        run: |
-          xvfb-run --auto-servernum \
-            python3 -u app.py
-
-      # 8. 清理进程
-      - name: 🧽 清理进程和临时文件
+      # ==========================================
+      # 11. 运行结束
+      # ==========================================
+      - name: Finish
         if: always()
         run: |
-          pkill -f sing-box || true
-          pkill -f chromedriver || true
-          pkill -f chrome || true
-          pkill -f Xvfb || true
-
-          rm -f sing-box
-          rm -f sing-box-config.json
-          rm -f sing-box.log
-
-      # 9. 清理旧工作流记录
-      - name: 🧹 清理旧的工作流运行记录
-        if: always()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          runs=$(gh run list \
-            --workflow="${{ github.workflow }}" \
-            --limit=100 \
-            --json databaseId \
-            --jq '.[].databaseId')
-
-          count=0
-
-          for run_id in $runs; do
-            count=$((count + 1))
-
-            if [ "$count" -gt 1 ]; then
-              echo "删除运行记录: $run_id"
-              gh run delete "$run_id" || true
-            fi
-          done
+          echo "================================"
+          echo "Bot Hosting 自动续期任务结束"
+          echo "================================"
