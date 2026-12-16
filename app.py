@@ -27,9 +27,10 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 
 IS_PROXY = os.environ.get("IS_PROXY", "false").strip().lower() == "true"
 
-PROXY_SERVER = (
-    os.environ.get("PROXY_SERVER", "socks5://127.0.0.1:1080").strip()
-)
+PROXY_SERVER = os.environ.get(
+    "PROXY_SERVER",
+    "socks5://127.0.0.1:1080"
+).strip()
 
 HEADLESS = os.environ.get("HEADLESS", "true").strip().lower() == "true"
 
@@ -58,7 +59,7 @@ def send_telegram_message(message):
         response = requests.post(
             url,
             json={
-                "chat_id": TG_CHAT_ID,
+                "chat_id": TG_CHAT_ID.strip(),
                 "text": message
             },
             timeout=20
@@ -143,7 +144,8 @@ def get_current_ip():
         response = requests.get(
             "https://api.ip.sb/ip",
             proxies=proxies,
-            timeout=15
+            timeout=15,
+            trust_env=False
         )
 
         response.raise_for_status()
@@ -229,33 +231,9 @@ def is_logged_in(sb):
 # 5. 登录页面处理
 # ============================================================
 
-def open_email_login(sb):
+def find_visible_element(sb, selectors):
 
-    """
-    只点击明确的邮箱登录入口。
-    不再盲目点击任意 submit 按钮。
-    """
-
-    try:
-        email_input = sb.driver.find_elements(
-            By.CSS_SELECTOR,
-            'input[type="email"]'
-        )
-
-        if any(element.is_displayed() for element in email_input):
-            print("✅ 已经显示邮箱输入框")
-            return True
-
-    except Exception:
-        pass
-
-    possible_buttons = [
-        "button",
-        "[role='button']",
-        "a"
-    ]
-
-    for selector in possible_buttons:
+    for selector in selectors:
 
         try:
             elements = sb.driver.find_elements(
@@ -265,29 +243,49 @@ def open_email_login(sb):
 
             for element in elements:
 
-                if not element.is_displayed():
-                    continue
-
-                text = (element.text or "").strip().lower()
-
-                if text in (
-                    "continue with email",
-                    "sign in with email",
-                    "email"
-                ):
-
-                    print("🖱️ 点击邮箱登录入口")
-                    element.click()
-
-                    wait_page(sb, 3)
-                    return True
+                if element.is_displayed():
+                    return element
 
         except Exception:
             continue
 
-    print("ℹ️ 未找到明确的邮箱登录入口，继续检查邮箱输入框")
+    return None
 
-    return True
+
+def click_continue_with_email(sb):
+
+    print("🖱️ 点击 Continue with email...")
+
+    xpath_list = [
+        "//button[contains(normalize-space(.), 'Continue with email')]",
+        "//*[@role='button' and contains(normalize-space(.), 'Continue with email')]",
+        "//a[contains(normalize-space(.), 'Continue with email')]"
+    ]
+
+    for xpath in xpath_list:
+
+        try:
+            button = WebDriverWait(
+                sb.driver,
+                5
+            ).until(
+                EC.element_to_be_clickable(
+                    (By.XPATH, xpath)
+                )
+            )
+
+            button.click()
+
+            print("✅ 已点击 Continue with email")
+
+            return True
+
+        except Exception:
+            continue
+
+    print("❌ 未找到 Continue with email 按钮")
+
+    return False
 
 
 def login(sb):
@@ -298,19 +296,52 @@ def login(sb):
     sb.open(LOGIN_URL)
     wait_page(sb, 4)
 
-    open_email_login(sb)
+    # --------------------------------------------------------
+    # 第一步：检查邮箱输入框
+    # --------------------------------------------------------
 
-    # 邮箱输入框
-    try:
+    email_element = find_visible_element(
+        sb,
+        [
+            'input[type="email"]',
+            'input[name="email"]'
+        ]
+    )
 
-        email_element = WebDriverWait(
-            sb.driver,
-            20
-        ).until(
-            EC.visibility_of_element_located(
-                (By.CSS_SELECTOR, 'input[type="email"]')
+    # 如果没有邮箱输入框，先尝试打开邮箱登录入口
+    if not email_element:
+
+        if not click_continue_with_email(sb):
+            print_login_diagnostics(sb)
+            return False
+
+        try:
+            email_element = WebDriverWait(
+                sb.driver,
+                15
+            ).until(
+                EC.visibility_of_element_located(
+                    (
+                        By.CSS_SELECTOR,
+                        'input[type="email"]'
+                    )
+                )
             )
-        )
+
+        except Exception as e:
+
+            print("❌ 邮箱输入框未找到:", str(e))
+            print_login_diagnostics(sb)
+
+            return False
+
+    print("✅ 已经显示邮箱输入框")
+
+    # --------------------------------------------------------
+    # 第二步：填写邮箱
+    # --------------------------------------------------------
+
+    try:
 
         email_element.clear()
         email_element.send_keys(EMAIL)
@@ -319,12 +350,26 @@ def login(sb):
 
     except Exception as e:
 
-        print("❌ 邮箱输入框未找到:", str(e))
+        print("❌ 邮箱填写失败:", str(e))
         print_login_diagnostics(sb)
 
         return False
 
-    # 密码输入框
+    # --------------------------------------------------------
+    # 第三步：点击 Continue with email
+    # --------------------------------------------------------
+
+    if not click_continue_with_email(sb):
+
+        print_login_diagnostics(sb)
+        return False
+
+    # --------------------------------------------------------
+    # 第四步：等待密码输入框
+    # --------------------------------------------------------
+
+    print("⏳ 等待密码输入框...")
+
     try:
 
         password_element = WebDriverWait(
@@ -336,10 +381,7 @@ def login(sb):
             )
         )
 
-        password_element.clear()
-        password_element.send_keys(PASSWORD)
-
-        print("🔑 密码填写完成")
+        print("✅ 密码输入框已出现")
 
     except Exception as e:
 
@@ -348,49 +390,69 @@ def login(sb):
 
         return False
 
-    # 检查是否需要人工验证
-    challenge = sb.driver.execute_script("""
-        return !!document.querySelector(
-            'iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
-        );
-    """)
+    # --------------------------------------------------------
+    # 第五步：填写密码
+    # --------------------------------------------------------
+
+    try:
+
+        password_element.clear()
+        password_element.send_keys(PASSWORD)
+
+        print("🔑 密码填写完成")
+
+    except Exception as e:
+
+        print("❌ 密码填写失败:", str(e))
+        print_login_diagnostics(sb)
+
+        return False
+
+    # --------------------------------------------------------
+    # 第六步：检查人机验证
+    # --------------------------------------------------------
+
+    try:
+
+        challenge = sb.driver.execute_script("""
+            return !!document.querySelector(
+                'iframe[src*="challenges.cloudflare.com"],
+                .cf-turnstile'
+            );
+        """)
+
+    except Exception:
+        challenge = False
 
     if challenge:
 
         print("\n🛡️ 检测到网站人机验证")
-        print("⚠️ 当前为自动化运行环境，无法代替用户完成验证。")
-        print("请在允许人工操作的浏览器环境中完成验证后再运行。")
+        print("⚠️ 需要通过网站支持的人工方式完成验证。")
 
         print_login_diagnostics(sb)
 
         return False
 
-    # 提交登录
+    # --------------------------------------------------------
+    # 第七步：提交密码
+    # --------------------------------------------------------
+
     print("🖱️ 提交登录...")
 
     try:
 
-        submit_buttons = sb.driver.find_elements(
-            By.CSS_SELECTOR,
-            'button[type="submit"]'
+        submit_button = WebDriverWait(
+            sb.driver,
+            15
+        ).until(
+            EC.element_to_be_clickable(
+                (By.CSS_SELECTOR, 'button[type="submit"]')
+            )
         )
 
-        submit_button = None
-
-        for button in submit_buttons:
-
-            if button.is_displayed() and button.is_enabled():
-                submit_button = button
-                break
-
-        if not submit_button:
-
-            print("❌ 未找到可用的登录提交按钮")
-            print_login_diagnostics(sb)
-
-            return False
-
         submit_button.click()
+
+        print("✅ 登录提交按钮已点击")
 
     except Exception as e:
 
@@ -399,41 +461,63 @@ def login(sb):
 
         return False
 
-    # 等待认证结果
+    # --------------------------------------------------------
+    # 第八步：等待服务器认证
+    # --------------------------------------------------------
+
     print("⏳ 等待服务器处理登录...")
 
     try:
 
-        WebDriverWait(sb.driver, 20).until(
+        WebDriverWait(sb.driver, 25).until(
             lambda driver: (
                 "/login" not in driver.current_url.lower()
                 or "error=" in driver.current_url.lower()
+                or "invalid" in driver.page_source.lower()
             )
         )
 
     except Exception:
-        print("⚠️ 登录后 URL 暂未发生变化")
+        print("⚠️ 登录后页面暂未发生明显变化")
 
     wait_page(sb, 3)
 
     print_login_diagnostics(sb)
 
     current_url = sb.driver.current_url.lower()
+    page_text = get_page_text(sb).lower()
 
     if "error=disconnect" in current_url:
 
         print("❌ 服务器返回 error=disconnect")
-
-        print(
-            "可能原因：代理出口限制、认证会话异常、"
-            "网站服务器拒绝请求或登录流程不匹配。"
-        )
+        print("可能原因：代理出口限制、认证会话异常或服务器拒绝请求。")
 
         return False
 
     if "/login" in current_url:
 
         print("❌ 登录后仍然停留在登录页面")
+
+        return False
+
+    if any(
+        word in page_text
+        for word in [
+            "invalid email",
+            "invalid password",
+            "incorrect password",
+            "authentication failed"
+        ]
+    ):
+
+        print("❌ 页面提示账号或密码验证失败")
+
+        return False
+
+    if not is_logged_in(sb):
+
+        print("❌ 登录状态未确认")
+
         return False
 
     print("✅ 登录页面已跳转")
@@ -791,6 +875,11 @@ def main():
     }
 
     if IS_PROXY:
+
+        if not PROXY_SERVER:
+            print("❌ IS_PROXY=true，但 PROXY_SERVER 为空")
+            return
+
         sb_kwargs["proxy"] = PROXY_SERVER
 
     print("\n【浏览器配置】")
