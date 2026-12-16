@@ -1,11 +1,9 @@
-
 name: Bot Hosting Auto Renew
 
 on:
   workflow_dispatch:
   schedule:
-    # 每天北京时间上午 9:00 运行
-    # GitHub Actions cron 使用 UTC，需减去 8 小时
+    # 每天北京时间上午 9:00（UTC 01:00）
     - cron: "0 1 * * *"
 
 permissions:
@@ -18,7 +16,7 @@ concurrency:
 jobs:
   renew:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     env:
       EMAIL: ${{ secrets.EMAIL }}
@@ -27,33 +25,26 @@ jobs:
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
 
-      NODE_LINK: ${{ secrets.NODE_LINK }}
-
+      # Bot-Hosting 上已经运行的 SOCKS5 服务
       IS_PROXY: "true"
-      PROXY_SERVER: "socks5://127.0.0.1:1080"
-      HEADLESS: "false"
+      PROXY_SERVER: "socks5://fi20.bot-hosting.cloud:27558"
 
+      # 如果 SOCKS5 需要用户名和密码，请在 GitHub Secrets 中设置这两个值
+      PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
+      PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
+
+      HEADLESS: "false"
       PYTHONUNBUFFERED: "1"
 
     steps:
-      # ==========================================
-      # 1. 获取 GitHub 仓库代码
-      # ==========================================
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      # ==========================================
-      # 2. 设置 Python
-      # ==========================================
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-          cache: "pip"
 
-      # ==========================================
-      # 3. 安装系统依赖
-      # ==========================================
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -69,146 +60,37 @@ jobs:
             libgbm1 \
             libasound2t64
 
-      # ==========================================
-      # 4. 安装 Python 依赖
-      # ==========================================
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install seleniumbase requests
+          python -m pip install "seleniumbase" "requests[socks]"
 
-      # ==========================================
-      # 5. 检查必要的 Secrets
-      # ==========================================
-      - name: Check environment
+      - name: Check required secrets
+        shell: bash
         run: |
-          echo "========== 环境检查 =========="
+          set -e
+          echo "========== 环境变量检查 =========="
 
           if [ -z "$EMAIL" ]; then
-            echo "❌ EMAIL 未配置"
+            echo "❌ GitHub Secret EMAIL 未设置"
             exit 1
           fi
 
           if [ -z "$PASSWORD" ]; then
-            echo "❌ PASSWORD 未配置"
+            echo "❌ GitHub Secret PASSWORD 未设置"
+            exit 1
+          fi
+
+          if [ -z "$PROXY_SERVER" ]; then
+            echo "❌ PROXY_SERVER 未设置"
             exit 1
           fi
 
           echo "✅ EMAIL 已配置"
           echo "✅ PASSWORD 已配置"
+          echo "✅ SOCKS5 代理地址已配置"
 
-          if [ -n "$TG_BOT_TOKEN" ]; then
-            echo "✅ Telegram Bot Token 已配置"
-          else
-            echo "⚠️ Telegram Bot Token 未配置"
-          fi
-
-          if [ -n "$TG_CHAT_ID" ]; then
-            echo "✅ Telegram Chat ID 已配置"
-          else
-            echo "⚠️ Telegram Chat ID 未配置"
-          fi
-
-          echo "IS_PROXY: $IS_PROXY"
-          echo "PROXY_SERVER: $PROXY_SERVER"
-          echo "HEADLESS: $HEADLESS"
-
-      # ==========================================
-      # 6. 启动 sing-box 代理
-      # ==========================================
-      # 如果你的仓库已经有 sing-box 启动步骤，
-      # 请保留原来的节点配置和启动命令。
-      # 这里不虚构节点配置文件。
-      #
-      # 如果代理已由其他步骤启动，请删除此注释区域，
-      # 保留你原来的代理启动步骤。
-      # ==========================================
-
-      # ==========================================
-      # 7. 验证代理端口
-      # ==========================================
-      - name: Check proxy port
-        if: env.IS_PROXY == 'true'
-        run: |
-          echo "========== 代理端口检查 =========="
-
-          for i in {1..15}; do
-            if timeout 2 bash -c '</dev/tcp/127.0.0.1/1080' 2>/dev/null; then
-              echo "✅ SOCKS5 代理端口 1080 已启动"
-              exit 0
-            fi
-
-            echo "等待代理启动... ($i/15)"
-            sleep 2
-          done
-
-          echo "❌ 代理端口 1080 未启动"
-          exit 1
-
-      # ==========================================
-      # 8. 验证实际执行的 app.py
-      # ==========================================
-      - name: Verify app.py
-        run: |
-          echo "========== 工作目录 =========="
-          pwd
-
-          echo "========== Git 提交版本 =========="
-          git rev-parse HEAD
-
-          echo "========== 当前分支 =========="
-          git branch --show-current
-
-          echo "========== app.py 文件路径 =========="
-          realpath app.py
-
-          echo "========== app.py 文件校验 =========="
-          sha256sum app.py
-
-          echo "========== login 函数数量 =========="
-          grep -n '^def login(sb):' app.py || true
-
-          echo "========== 邮箱登录函数 =========="
-          grep -n 'click_continue_with_email' app.py || true
-
-          echo "========== 登录流程标记 =========="
-          grep -n '邮箱填写完成\|点击 Continue with email\|等待密码输入框\|APP_LOGIN_V2' app.py || true
-
-          echo "========== Python 语法检查 =========="
-          python -m py_compile app.py
-
-          echo "✅ app.py 检查通过"
-
-      # ==========================================
-      # 9. 检查代理出口 IP
-      # ==========================================
-      - name: Check proxy IP
-        if: env.IS_PROXY == 'true'
-        run: |
-          echo "========== 代理出口 IP =========="
-
-          curl -sS \
-            --connect-timeout 10 \
-            --max-time 20 \
-            --socks5-hostname 127.0.0.1:1080 \
-            https://api.ipify.org || true
-
-          echo ""
-
-      # ==========================================
-      # 10. 执行自动续期脚本
-      # ==========================================
-      - name: Run script
-        run: |
-          echo "========== 开始执行 app.py =========="
-          xvfb-run --auto-servernum python3 -u app.py
-
-      # ==========================================
-      # 11. 运行结束
-      # ==========================================
-      - name: Finish
-        if: always()
-        run: |
-          echo "================================"
-          echo "Bot Hosting 自动续期任务结束"
-          echo "================================"
+          if [ -n "$PROXY_USERNAME" ] || [ -n "$PROXY_PASSWORD" ]; then
+            if [ -z "$PROXY_USERNAME" ] || [ -z "$PROXY_PASSWORD" ]; then
+              echo "❌ SOCKS5 用户名和密码必须同时配置"
+              exit 1
