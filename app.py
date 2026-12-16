@@ -340,6 +340,61 @@ def get_expiry_from_dom(sb) -> str:
             pass
     return None
 
+def diagnose_billing_page(sb):
+    """诊断账单页面的真实 DOM 结构"""
+
+    print("\n" + "=" * 60)
+    print("开始 DOM 页面诊断")
+    print("=" * 60)
+
+    # 1. 页面基本信息
+    print("\n【页面基本信息】")
+    print("URL:", sb.driver.current_url)
+    print("标题:", sb.driver.title)
+
+    # 2. 页面可见文字
+    print("\n【页面可见文字】")
+    body_text = sb.driver.execute_script(
+        "return document.body.innerText;"
+    )
+    print(body_text[:10000] if body_text else "没有获取到页面文字")
+
+    # 3. 页面按钮
+    print("\n【按钮信息】")
+    buttons = sb.driver.execute_script("""
+        return Array.from(document.querySelectorAll(
+            'button, input[type="button"], input[type="submit"], [role="button"]'
+        )).map(el => ({
+            tag: el.tagName,
+            text: (el.innerText || el.value || '').trim(),
+            disabled: el.disabled,
+            class: el.className
+        }));
+    """)
+
+    for item in buttons:
+        print(item)
+
+    # 4. 日期和续期相关元素
+    print("\n【日期及续期元素】")
+    elements = sb.driver.execute_script("""
+        return Array.from(document.querySelectorAll(
+            'time, [datetime], [class*="date"], [class*="expire"], [class*="renew"], [class*="meta"]'
+        )).map(el => ({
+            tag: el.tagName,
+            text: (el.innerText || '').trim(),
+            datetime: el.getAttribute('datetime'),
+            class: el.className
+        })).filter(el => el.text || el.datetime);
+    """)
+
+    for item in elements:
+        print(item)
+
+    print("\n" + "=" * 60)
+    print("DOM 页面诊断结束")
+    print("=" * 60)
+
 # 主流程
 def main():
     print("#" * 25)
@@ -410,6 +465,8 @@ def main():
                 if "/dash/billings" in current_url and "/login" not in current_url and "error=" not in current_url:
                     login_ok = True
                     print("✅ Password 登录成功,当前已到达账单页")
+                    # DOM 诊断：获取账单页面真实结构
+diagnose_billing_page(sb)
                 else:
                     print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
