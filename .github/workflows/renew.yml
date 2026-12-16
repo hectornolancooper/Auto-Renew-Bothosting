@@ -1,96 +1,68 @@
-name: Bot Hosting Auto Renew
+name: Auto Renew Bot-hosting
 
 on:
-  workflow_dispatch:
   schedule:
-    # 每天北京时间上午 9:00（UTC 01:00）
-    - cron: "0 1 * * *"
-
-permissions:
-  contents: read
-
-concurrency:
-  group: bot-hosting-renew
-  cancel-in-progress: false
+    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+  workflow_dispatch:
 
 jobs:
-  renew:
+  Renew-bot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-
-    env:
-      EMAIL: ${{ secrets.EMAIL }}
-      PASSWORD: ${{ secrets.PASSWORD }}
-
-      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-
-      # Bot-Hosting 上已经运行的 SOCKS5 服务
-      IS_PROXY: "true"
-      PROXY_SERVER: "socks5://fi20.bot-hosting.cloud:27558"
-
-      # 如果 SOCKS5 需要用户名和密码，请在 GitHub Secrets 中设置这两个值
-      PROXY_USERNAME: ${{ secrets.PROXY_USERNAME }}
-      PROXY_PASSWORD: ${{ secrets.PROXY_PASSWORD }}
-
-      HEADLESS: "false"
-      PYTHONUNBUFFERED: "1"
+    permissions:
+      actions: write
+      contents: read
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
-      - name: Set up Python
+      - name: ⚙ 设置 Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: '3.12'
 
-      - name: Install system dependencies
+      - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            xvfb \
-            wget \
-            curl \
-            unzip \
-            fonts-liberation \
-            libnss3 \
-            libatk-bridge2.0-0 \
-            libgtk-3-0 \
-            libgbm1 \
-            libasound2t64
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
+          pip install seleniumbase requests
+          seleniumbase install chromedriver
 
-      - name: Install Python dependencies
+      - name: ⚙ 设置代理 (sing-box)
+        continue-on-error: true
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install "seleniumbase" "requests[socks]"
+          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
-      - name: Check required secrets
-        shell: bash
+      - name: 🚀 运行续期脚本
+        env:
+          EMAIL: ${{ secrets.EMAIL }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          set -e
-          echo "========== 环境变量检查 =========="
+          xvfb-run --auto-servernum python3 app.py
 
-          if [ -z "$EMAIL" ]; then
-            echo "❌ GitHub Secret EMAIL 未设置"
-            exit 1
-          fi
+      - name: 🧽 清理进程和临时文件
+        if: always()
+        run: |
+          pkill -f sing-box || true
+          pkill -f chromedriver || true
+          pkill -f chrome || true
+          pkill -f Xvfb || true
+          rm -f sing-box sing-box-config.json sing-box.log
 
-          if [ -z "$PASSWORD" ]; then
-            echo "❌ GitHub Secret PASSWORD 未设置"
-            exit 1
-          fi
-
-          if [ -z "$PROXY_SERVER" ]; then
-            echo "❌ PROXY_SERVER 未设置"
-            exit 1
-          fi
-
-          echo "✅ EMAIL 已配置"
-          echo "✅ PASSWORD 已配置"
-          echo "✅ SOCKS5 代理地址已配置"
-
-          if [ -n "$PROXY_USERNAME" ] || [ -n "$PROXY_PASSWORD" ]; then
-            if [ -z "$PROXY_USERNAME" ] || [ -z "$PROXY_PASSWORD" ]; then
-              echo "❌ SOCKS5 用户名和密码必须同时配置"
-              exit 1
+      - name: 🧹 清理旧的工作流运行记录
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh run list --workflow="${{ github.workflow }}" --limit=100 --json databaseId --jq '.[].databaseId')
+          count=0
+          for run_id in $runs; do
+            count=$((count + 1))
+            if [ $count -gt 1 ]; then
+              echo "删除运行记录: $run_id"
+              gh run delete $run_id || true
+            fi
+          done
