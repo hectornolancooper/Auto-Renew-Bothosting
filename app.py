@@ -7,8 +7,12 @@ import re
 import sys
 import time
 import requests
+
 from datetime import datetime
 from seleniumbase import SB
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
 
 
 # ============================================================
@@ -21,19 +25,20 @@ PASSWORD = os.environ.get("PASSWORD", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 
-IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
-PROXY_SERVER = os.environ.get(
-    "PROXY_SERVER", "socks5://127.0.0.1:1080"
-).strip()
+IS_PROXY = os.environ.get("IS_PROXY", "false").strip().lower() == "true"
 
-HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
+PROXY_SERVER = (
+    os.environ.get("PROXY_SERVER", "socks5://127.0.0.1:1080").strip()
+)
+
+HEADLESS = os.environ.get("HEADLESS", "true").strip().lower() == "true"
 
 BASE_URL = "https://bot-hosting.net"
+LOGIN_URL = BASE_URL + "/login"
 BILLING_URL = BASE_URL + "/dash/billings"
 
-
 if not EMAIL or not PASSWORD:
-    print("❌ 未配置 EMAIL 或 PASSWORD，脚本终止")
+    print("❌ 未配置 EMAIL 或 PASSWORD")
     sys.exit(1)
 
 
@@ -42,6 +47,7 @@ if not EMAIL or not PASSWORD:
 # ============================================================
 
 def send_telegram_message(message):
+
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("⚠️ Telegram 未配置，跳过通知")
         return False
@@ -55,41 +61,48 @@ def send_telegram_message(message):
                 "chat_id": TG_CHAT_ID,
                 "text": message
             },
-            timeout=15
+            timeout=20
         )
 
-        response.raise_for_status()
-        result = response.json()
+        try:
+            result = response.json()
+        except ValueError:
+            result = {}
 
-        if result.get("ok") is True:
+        if response.ok and result.get("ok") is True:
             print("✅ Telegram 通知发送成功")
             return True
 
-        print("❌ Telegram 返回失败:", result.get("description"))
+        print("❌ Telegram 通知失败")
+        print("HTTP 状态码:", response.status_code)
+        print(
+            "Telegram 错误:",
+            result.get("description", response.text[:500])
+        )
+
         return False
 
-    except Exception as e:
-        print(f"❌ Telegram 发送失败: {type(e).__name__}: {e}")
+    except requests.RequestException as e:
+        print("❌ Telegram 网络请求失败:", str(e))
         return False
 
 
 def mask_email(email):
+
     if "@" not in email:
-        return email[:2] + "****"
+        return "****"
 
     name, domain = email.split("@", 1)
 
-    if len(name) <= 4:
-        return name + "@" + domain
+    if len(name) <= 2:
+        return name[0] + "***@" + domain if name else "***@" + domain
 
-    return name[:2] + "****" + name[-2:] + "@" + domain
+    return name[:2] + "****@" + domain
 
 
 def format_notification(status, extra="", error="", expiry_date=""):
-    now = time.strftime(
-        "%Y-%m-%d %H:%M:%S",
-        time.gmtime(time.time() + 8 * 3600)
-    )
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     lines = [
         "🇫🇮 Bot-hosting 续期通知",
@@ -113,10 +126,11 @@ def format_notification(status, extra="", error="", expiry_date=""):
 
 
 # ============================================================
-# 3. 基础工具
+# 3. 网络和代理
 # ============================================================
 
 def get_current_ip():
+
     proxies = None
 
     if IS_PROXY:
@@ -131,32 +145,47 @@ def get_current_ip():
             proxies=proxies,
             timeout=15
         )
+
         response.raise_for_status()
         return response.text.strip()
 
     except Exception as e:
-        print(f"⚠️ 获取出口 IP 失败: {e}")
+        print("⚠️ 获取出口 IP 失败:", str(e))
         return "获取失败"
 
 
+def print_proxy_status():
+
+    print("\n【网络配置检查】")
+
+    if IS_PROXY:
+        print("🔗 代理状态: 已开启")
+        print("🔗 代理地址:", PROXY_SERVER)
+    else:
+        print("🔗 代理状态: 已关闭")
+        print("🌐 浏览器和 Python 请求使用直连")
+
+    print("📍 当前出口 IP:", get_current_ip())
+
+
+# ============================================================
+# 4. 页面工具
+# ============================================================
+
 def get_page_text(sb):
+
     try:
         return sb.driver.execute_script(
             "return document.body.innerText || '';"
         ) or ""
-    except Exception:
-        return ""
 
-
-def get_page_source(sb):
-    try:
-        return sb.driver.page_source or ""
     except Exception:
         return ""
 
 
 def wait_page(sb, seconds=3):
-    sb.sleep(seconds)
+
+    time.sleep(seconds)
 
     try:
         sb.wait_for_ready_state_complete()
@@ -164,30 +193,268 @@ def wait_page(sb, seconds=3):
         pass
 
 
+def print_login_diagnostics(sb):
+
+    print("\n" + "=" * 55)
+    print("登录页面诊断")
+    print("=" * 55)
+
+    try:
+        print("当前 URL:", sb.driver.current_url)
+        print("页面标题:", sb.driver.title)
+
+        print("\n页面可见文字:")
+        print(get_page_text(sb)[:5000])
+
+    except Exception as e:
+        print("诊断失败:", str(e))
+
+    print("=" * 55)
+
+
+def is_logged_in(sb):
+
+    current_url = sb.driver.current_url.lower()
+
+    if "/login" in current_url:
+        return False
+
+    if "error=" in current_url:
+        return False
+
+    return True
+
+
 # ============================================================
-# 4. 日期识别
+# 5. 登录页面处理
+# ============================================================
+
+def open_email_login(sb):
+
+    """
+    只点击明确的邮箱登录入口。
+    不再盲目点击任意 submit 按钮。
+    """
+
+    try:
+        email_input = sb.driver.find_elements(
+            By.CSS_SELECTOR,
+            'input[type="email"]'
+        )
+
+        if any(element.is_displayed() for element in email_input):
+            print("✅ 已经显示邮箱输入框")
+            return True
+
+    except Exception:
+        pass
+
+    possible_buttons = [
+        "button",
+        "[role='button']",
+        "a"
+    ]
+
+    for selector in possible_buttons:
+
+        try:
+            elements = sb.driver.find_elements(
+                By.CSS_SELECTOR,
+                selector
+            )
+
+            for element in elements:
+
+                if not element.is_displayed():
+                    continue
+
+                text = (element.text or "").strip().lower()
+
+                if text in (
+                    "continue with email",
+                    "sign in with email",
+                    "email"
+                ):
+
+                    print("🖱️ 点击邮箱登录入口")
+                    element.click()
+
+                    wait_page(sb, 3)
+                    return True
+
+        except Exception:
+            continue
+
+    print("ℹ️ 未找到明确的邮箱登录入口，继续检查邮箱输入框")
+
+    return True
+
+
+def login(sb):
+
+    print("\n🚀 启动浏览器")
+    print("🌐 访问:", LOGIN_URL)
+
+    sb.open(LOGIN_URL)
+    wait_page(sb, 4)
+
+    open_email_login(sb)
+
+    # 邮箱输入框
+    try:
+
+        email_element = WebDriverWait(
+            sb.driver,
+            20
+        ).until(
+            EC.visibility_of_element_located(
+                (By.CSS_SELECTOR, 'input[type="email"]')
+            )
+        )
+
+        email_element.clear()
+        email_element.send_keys(EMAIL)
+
+        print("📧 邮箱填写完成")
+
+    except Exception as e:
+
+        print("❌ 邮箱输入框未找到:", str(e))
+        print_login_diagnostics(sb)
+
+        return False
+
+    # 密码输入框
+    try:
+
+        password_element = WebDriverWait(
+            sb.driver,
+            20
+        ).until(
+            EC.visibility_of_element_located(
+                (By.CSS_SELECTOR, 'input[type="password"]')
+            )
+        )
+
+        password_element.clear()
+        password_element.send_keys(PASSWORD)
+
+        print("🔑 密码填写完成")
+
+    except Exception as e:
+
+        print("❌ 密码输入框未找到:", str(e))
+        print_login_diagnostics(sb)
+
+        return False
+
+    # 检查是否需要人工验证
+    challenge = sb.driver.execute_script("""
+        return !!document.querySelector(
+            'iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
+        );
+    """)
+
+    if challenge:
+
+        print("\n🛡️ 检测到网站人机验证")
+        print("⚠️ 当前为自动化运行环境，无法代替用户完成验证。")
+        print("请在允许人工操作的浏览器环境中完成验证后再运行。")
+
+        print_login_diagnostics(sb)
+
+        return False
+
+    # 提交登录
+    print("🖱️ 提交登录...")
+
+    try:
+
+        submit_buttons = sb.driver.find_elements(
+            By.CSS_SELECTOR,
+            'button[type="submit"]'
+        )
+
+        submit_button = None
+
+        for button in submit_buttons:
+
+            if button.is_displayed() and button.is_enabled():
+                submit_button = button
+                break
+
+        if not submit_button:
+
+            print("❌ 未找到可用的登录提交按钮")
+            print_login_diagnostics(sb)
+
+            return False
+
+        submit_button.click()
+
+    except Exception as e:
+
+        print("❌ 登录提交失败:", str(e))
+        print_login_diagnostics(sb)
+
+        return False
+
+    # 等待认证结果
+    print("⏳ 等待服务器处理登录...")
+
+    try:
+
+        WebDriverWait(sb.driver, 20).until(
+            lambda driver: (
+                "/login" not in driver.current_url.lower()
+                or "error=" in driver.current_url.lower()
+            )
+        )
+
+    except Exception:
+        print("⚠️ 登录后 URL 暂未发生变化")
+
+    wait_page(sb, 3)
+
+    print_login_diagnostics(sb)
+
+    current_url = sb.driver.current_url.lower()
+
+    if "error=disconnect" in current_url:
+
+        print("❌ 服务器返回 error=disconnect")
+
+        print(
+            "可能原因：代理出口限制、认证会话异常、"
+            "网站服务器拒绝请求或登录流程不匹配。"
+        )
+
+        return False
+
+    if "/login" in current_url:
+
+        print("❌ 登录后仍然停留在登录页面")
+        return False
+
+    print("✅ 登录页面已跳转")
+
+    return True
+
+
+# ============================================================
+# 6. 日期识别
 # ============================================================
 
 DATE_PATTERNS = [
-    # 2027-01-15
     r"\b\d{4}-\d{1,2}-\d{1,2}\b",
-
-    # 2027/01/15
     r"\b\d{4}/\d{1,2}/\d{1,2}\b",
-
-    # 01/15/2027
     r"\b\d{1,2}/\d{1,2}/\d{4}\b",
-
-    # 15 Jan 2027
     r"\b\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}\b",
-
-    # Jan 15, 2027
     r"\b[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4}\b"
 ]
 
 
 def normalize_date(date_string):
-    date_string = date_string.strip()
 
     formats = [
         "%Y-%m-%d",
@@ -203,9 +470,16 @@ def normalize_date(date_string):
     ]
 
     for fmt in formats:
+
         try:
-            result = datetime.strptime(date_string, fmt)
+
+            result = datetime.strptime(
+                date_string.strip(),
+                fmt
+            )
+
             return result.strftime("%Y/%m/%d")
+
         except ValueError:
             continue
 
@@ -213,10 +487,12 @@ def normalize_date(date_string):
 
 
 def find_date(text):
+
     if not text:
         return None
 
     for pattern in DATE_PATTERNS:
+
         match = re.search(pattern, text, re.I)
 
         if match:
@@ -226,12 +502,10 @@ def find_date(text):
 
 
 def extract_expiry_date(page_text):
+
     if not page_text:
         return None
 
-    lines = page_text.splitlines()
-
-    # 优先查找包含到期关键词的行
     keywords = [
         "expires",
         "expiry",
@@ -245,15 +519,19 @@ def extract_expiry_date(page_text):
         "续期日期"
     ]
 
+    lines = page_text.splitlines()
+
     for index, line in enumerate(lines):
+
         if any(word in line.lower() for word in keywords):
+
             result = find_date(line)
 
             if result:
                 return result
 
-            # 有些网页把标题和日期分成两行
             if index + 1 < len(lines):
+
                 result = find_date(lines[index + 1])
 
                 if result:
@@ -263,34 +541,25 @@ def extract_expiry_date(page_text):
 
 
 # ============================================================
-# 5. DOM 诊断
+# 7. 账单页面诊断
 # ============================================================
 
 def diagnose_billing_page(sb):
-    print("\n" + "=" * 60)
-    print("开始 DOM 页面诊断")
-    print("=" * 60)
 
-    print("\n【页面基本信息】")
+    print("\n" + "=" * 55)
+    print("账单页面 DOM 诊断")
+    print("=" * 55)
 
-    try:
-        print("URL:", sb.driver.current_url)
-        print("标题:", sb.driver.title)
-    except Exception as e:
-        print("页面信息读取失败:", e)
+    print("URL:", sb.driver.current_url)
+    print("标题:", sb.driver.title)
 
-    print("\n【页面可见文字】")
+    print("\n【页面文字】")
+    print(get_page_text(sb)[:10000])
 
-    body_text = get_page_text(sb)
-
-    if body_text:
-        print(body_text[:10000])
-    else:
-        print("没有获取到页面文字")
-
-    print("\n【按钮信息】")
+    print("\n【按钮】")
 
     try:
+
         buttons = sb.driver.execute_script("""
             return Array.from(document.querySelectorAll(
                 'button, input[type="button"], input[type="submit"], [role="button"]'
@@ -306,15 +575,13 @@ def diagnose_billing_page(sb):
         for item in buttons:
             print(item)
 
-        if not buttons:
-            print("没有找到按钮")
-
     except Exception as e:
-        print("按钮诊断失败:", e)
+        print("按钮诊断失败:", str(e))
 
     print("\n【日期及续期元素】")
 
     try:
+
         elements = sb.driver.execute_script("""
             return Array.from(document.querySelectorAll(
                 'time, [datetime], [class*="date"], [class*="expire"], [class*="renew"], [class*="meta"]'
@@ -330,92 +597,39 @@ def diagnose_billing_page(sb):
         for item in elements:
             print(item)
 
-        if not elements:
-            print("没有找到日期或续期相关元素")
-
     except Exception as e:
-        print("日期元素诊断失败:", e)
+        print("日期诊断失败:", str(e))
 
-    print("\n" + "=" * 60)
-    print("DOM 页面诊断结束")
-    print("=" * 60)
+    print("=" * 55)
 
 
 # ============================================================
-# 6. 人工完成网站验证
-# ============================================================
-
-def wait_for_manual_verification(sb, timeout=180):
-    """
-    不自动破解或绕过人机验证。
-    如果检测到验证组件，等待用户在浏览器中完成验证。
-    """
-
-    try:
-        challenge_exists = sb.driver.execute_script("""
-            return !!document.querySelector(
-                'iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
-            );
-        """)
-    except Exception:
-        challenge_exists = False
-
-    if not challenge_exists:
-        return True
-
-    print("\n🛡️ 检测到网站人机验证")
-    print("请在浏览器中正常完成人工验证。")
-
-    try:
-        input("完成验证后，请回到终端按 Enter 继续...")
-    except EOFError:
-        print("❌ 当前环境无法接收人工确认")
-        return False
-
-    deadline = time.time() + timeout
-
-    while time.time() < deadline:
-        try:
-            still_present = sb.driver.execute_script("""
-                return !!document.querySelector(
-                    'iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
-                );
-            """)
-
-            if not still_present:
-                print("✅ 验证组件已消失")
-                return True
-
-        except Exception:
-            pass
-
-        time.sleep(2)
-
-    print("⚠️ 验证状态无法确认，请检查浏览器")
-    return False
-
-
-# ============================================================
-# 7. 续期按钮识别
+# 8. 续期按钮识别
 # ============================================================
 
 def inspect_renew_buttons(sb):
-    print("\n🔍 正在检查续期按钮...")
+
+    print("\n🔍 检查续期按钮")
 
     try:
+
         buttons = sb.driver.find_elements(
-            "css selector",
+            By.CSS_SELECTOR,
             "button, [role='button'], a"
         )
+
     except Exception as e:
-        print("按钮读取失败:", e)
+
+        print("按钮读取失败:", str(e))
         return None, None
 
     countdown = None
     renew_button = None
 
     for button in buttons:
+
         try:
+
             if not button.is_displayed():
                 continue
 
@@ -424,7 +638,7 @@ def inspect_renew_buttons(sb):
             if not text:
                 continue
 
-            print(f"按钮: {text[:150]}")
+            print("按钮:", text[:150])
 
             match = re.search(
                 r"(?:Renew in|Renewal cooldown)\s+(\d{1,3}:\d{2}:\d{2})",
@@ -436,16 +650,14 @@ def inspect_renew_buttons(sb):
                 countdown = match.group(1)
                 continue
 
-            # 只匹配明确的续期操作按钮
             if re.fullmatch(
                 r"Renew free plan|Renew",
                 text,
                 re.I
             ):
-                if not button.is_enabled():
-                    continue
 
-                renew_button = button
+                if button.is_enabled():
+                    renew_button = button
 
         except Exception:
             continue
@@ -454,7 +666,9 @@ def inspect_renew_buttons(sb):
 
 
 def format_countdown(value):
+
     try:
+
         h, m, s = map(int, value.split(":"))
 
         if h > 0:
@@ -470,20 +684,35 @@ def format_countdown(value):
 
 
 # ============================================================
-# 8. 续期后状态检查
+# 9. 续期结果检查
 # ============================================================
 
 def verify_renewal(sb, old_expiry):
-    print("\n⏳ 等待页面更新...")
+
+    print("\n⏳ 等待续期结果更新")
 
     wait_page(sb, 5)
 
     try:
         sb.refresh()
     except Exception as e:
-        print("页面刷新失败:", e)
+        print("刷新失败:", str(e))
 
     wait_page(sb, 5)
+
+    if "/dash/billings" not in sb.driver.current_url:
+
+        print("❌ 刷新后离开账单页面")
+
+        send_telegram_message(
+            format_notification(
+                "⚠️ 续期结果未知",
+                error="刷新后未能保持在账单页面",
+                expiry_date=old_expiry or ""
+            )
+        )
+
+        return False
 
     new_text = get_page_text(sb)
     new_expiry = extract_expiry_date(new_text)
@@ -491,7 +720,7 @@ def verify_renewal(sb, old_expiry):
     print("\n【续期后状态】")
 
     if new_expiry:
-        print("新的到期日期:", new_expiry)
+        print("新到期日期:", new_expiry)
     else:
         print("⚠️ 未识别到新的到期日期")
 
@@ -501,33 +730,35 @@ def verify_renewal(sb, old_expiry):
         re.I
     )
 
-    if countdown_match:
-        countdown = countdown_match.group(1)
-
-        print("新的倒计时:", countdown)
-
-        send_telegram_message(
-            format_notification(
-                "✅ 已检测到续期冷却倒计时",
-                extra=f"⏱️ 下次可续期时间: {format_countdown(countdown)}后",
-                expiry_date=new_expiry or "未获取到"
-            )
-        )
-
-        return True
-
     if new_expiry and new_expiry != old_expiry:
-        print("✅ 到期日期已发生变化")
+
+        print("✅ 到期日期发生变化")
 
         send_telegram_message(
             format_notification(
-                "✅ 到期日期已更新",
-                extra="请留意账户续期状态",
+                "✅ 续期成功：到期日期已更新",
                 expiry_date=new_expiry
             )
         )
 
         return True
+
+    if countdown_match:
+
+        countdown = countdown_match.group(1)
+
+        print("检测到续期冷却倒计时:", countdown)
+
+        send_telegram_message(
+            format_notification(
+                "⏳ 已检测到续期冷却倒计时",
+                extra=f"下次可续期时间: {format_countdown(countdown)}后",
+                expiry_date=new_expiry or old_expiry or ""
+            )
+        )
+
+        print("⚠️ 已检测到冷却状态，但仍建议核对到期日期")
+        return False
 
     print("⚠️ 暂时无法确认续期成功")
 
@@ -535,7 +766,7 @@ def verify_renewal(sb, old_expiry):
         format_notification(
             "⚠️ 续期结果未知",
             extra="请登录网站手动检查续期状态",
-            expiry_date=new_expiry or old_expiry or "未获取到"
+            expiry_date=new_expiry or old_expiry or ""
         )
     )
 
@@ -543,24 +774,16 @@ def verify_renewal(sb, old_expiry):
 
 
 # ============================================================
-# 9. 主流程
+# 10. 主流程
 # ============================================================
 
 def main():
 
-    print("#" * 35)
+    print("#" * 45)
     print("       Bot-hosting 自动续期")
-    print("#" * 35)
+    print("#" * 45)
 
-    print("\n【代理检查】")
-
-    if IS_PROXY:
-        print("🔗 代理:", PROXY_SERVER)
-    else:
-        print("🍭 使用直连")
-
-    ip = get_current_ip()
-    print("📍 当前出口 IP:", ip)
+    print_proxy_status()
 
     sb_kwargs = {
         "headless": HEADLESS,
@@ -570,7 +793,15 @@ def main():
     if IS_PROXY:
         sb_kwargs["proxy"] = PROXY_SERVER
 
-    login_ok = False
+    print("\n【浏览器配置】")
+
+    print("HEADLESS:", HEADLESS)
+    print("IS_PROXY:", IS_PROXY)
+
+    if IS_PROXY:
+        print("浏览器代理:", PROXY_SERVER)
+    else:
+        print("浏览器代理: 无")
 
     try:
 
@@ -580,109 +811,48 @@ def main():
             # 登录
             # ------------------------------------------------
 
-            print("\n🚀 启动浏览器...")
-            print("🌐 访问登录页面:", BASE_URL + "/login")
+            if not login(sb):
 
-            sb.open(BASE_URL + "/login")
-            wait_page(sb, 4)
+                print("❌ 自动登录失败")
 
-            # 先点击邮箱登录入口
-            try:
-                sb.click('button[type="submit"]', timeout=10)
-                wait_page(sb, 3)
-            except Exception:
-                print("ℹ️ 未找到初始登录按钮，继续检查页面")
-
-            # 填写邮箱
-            try:
-                sb.wait_for_element_visible(
-                    'input[type="email"]',
-                    timeout=20
-                )
-
-                sb.input('input[type="email"]', EMAIL)
-                print("📧 邮箱填写完成")
-
-            except Exception as e:
-                print("❌ 邮箱输入框未找到:", e)
                 send_telegram_message(
                     format_notification(
-                        "❌ 登录失败",
-                        error="邮箱输入框未找到"
+                        "❌ Bot-Hosting 登录失败",
+                        error="登录未成功，请查看 Actions 登录诊断日志"
                     )
                 )
+
                 return
 
-            # 填写密码
-            try:
-                sb.wait_for_element_visible(
-                    'input[type="password"]',
-                    timeout=20
-                )
+            # ------------------------------------------------
+            # 访问账单页面
+            # ------------------------------------------------
 
-                sb.input('input[type="password"]', PASSWORD)
-                print("🔑 密码填写完成")
+            print("\n🌐 打开账单页面")
 
-            except Exception as e:
-                print("❌ 密码输入框未找到:", e)
-                send_telegram_message(
-                    format_notification(
-                        "❌ 登录失败",
-                        error="密码输入框未找到"
-                    )
-                )
-                return
-
-            # 人工完成验证（如果出现）
-            wait_page(sb, 2)
-
-            if not wait_for_manual_verification(sb):
-                send_telegram_message(
-                    format_notification(
-                        "❌ 登录未完成",
-                        error="网站人机验证未能确认完成"
-                    )
-                )
-                return
-
-            # 提交登录
-            print("🖱️ 提交登录...")
-
-            try:
-                sb.click('button[type="submit"]', timeout=15)
-            except Exception as e:
-                print("❌ 登录按钮点击失败:", e)
-                send_telegram_message(
-                    format_notification(
-                        "❌ 登录失败",
-                        error="登录按钮点击失败"
-                    )
-                )
-                return
-
-            wait_page(sb, 6)
-
-            # 进入账单页
             sb.open(BILLING_URL)
             wait_page(sb, 5)
 
             current_url = sb.driver.current_url
 
-            print("📝 当前 URL:", current_url)
-            print("📝 页面标题:", sb.driver.title)
+            print("当前 URL:", current_url)
+            print("页面标题:", sb.driver.title)
 
             if "/dash/billings" not in current_url:
+
                 print("❌ 未能进入账单页面")
+
+                print_login_diagnostics(sb)
 
                 send_telegram_message(
                     format_notification(
                         "❌ 登录失败",
-                        error="没有成功进入账单页面"
+                        error="登录后无法访问账单页面"
                     )
                 )
+
                 return
 
-            login_ok = True
             print("✅ 登录成功，已到达账单页")
 
             # ------------------------------------------------
@@ -692,21 +862,16 @@ def main():
             diagnose_billing_page(sb)
 
             # ------------------------------------------------
-            # 到期日期提取
+            # 到期日期
             # ------------------------------------------------
-
-            print("\n📅 正在提取到期日期...")
 
             page_text = get_page_text(sb)
             current_expiry = extract_expiry_date(page_text)
 
-            if current_expiry:
-                print("✅ 当前到期日期:", current_expiry)
-            else:
-                print("⚠️ 未能提取当前到期日期")
+            print("\n📅 当前到期日期:", current_expiry or "未获取到")
 
             # ------------------------------------------------
-            # 识别续期按钮和倒计时
+            # 续期按钮
             # ------------------------------------------------
 
             renew_button, countdown = inspect_renew_buttons(sb)
@@ -720,8 +885,8 @@ def main():
                 send_telegram_message(
                     format_notification(
                         "⏳ 尚未到续期时间",
-                        extra=f"⏱️ 剩余时间: {friendly}",
-                        expiry_date=current_expiry or "未获取到"
+                        extra=f"剩余时间: {friendly}",
+                        expiry_date=current_expiry or ""
                     )
                 )
 
@@ -735,7 +900,7 @@ def main():
                     format_notification(
                         "⚠️ 无法确认续期状态",
                         extra="未找到可用续期按钮或倒计时，请检查 DOM 诊断结果",
-                        expiry_date=current_expiry or "未获取到"
+                        expiry_date=current_expiry or ""
                     )
                 )
 
@@ -745,14 +910,16 @@ def main():
             # 点击续期入口
             # ------------------------------------------------
 
-            print("\n🔄 找到续期按钮")
+            print("\n🔄 找到续期按钮，准备点击")
 
             try:
+
                 renew_button.click()
-                wait_page(sb, 4)
+                wait_page(sb, 3)
 
             except Exception as e:
-                print("❌ 点击续期入口失败:", e)
+
+                print("❌ 点击续期入口失败:", str(e))
 
                 send_telegram_message(
                     format_notification(
@@ -764,38 +931,30 @@ def main():
 
                 return
 
-            # 如果续期弹窗出现人工验证，等待用户处理
-            if not wait_for_manual_verification(sb):
-                send_telegram_message(
-                    format_notification(
-                        "⚠️ 续期验证未完成",
-                        error="请手动检查续期弹窗",
-                        expiry_date=current_expiry or ""
-                    )
-                )
-                return
-
             # ------------------------------------------------
-            # 识别弹窗中的确认按钮
+            # 检查确认弹窗
             # ------------------------------------------------
 
-            print("\n🔍 检查续期确认按钮...")
+            print("\n🔍 检查续期确认弹窗")
 
             try:
+
                 dialogs = sb.driver.find_elements(
-                    "css selector",
+                    By.CSS_SELECTOR,
                     '[role="dialog"]'
                 )
 
                 confirm_button = None
 
                 for dialog in dialogs:
+
                     buttons = dialog.find_elements(
-                        "css selector",
+                        By.CSS_SELECTOR,
                         "button"
                     )
 
                     for button in buttons:
+
                         text = (button.text or "").strip()
 
                         if (
@@ -807,6 +966,7 @@ def main():
                             and button.is_displayed()
                             and button.is_enabled()
                         ):
+
                             confirm_button = button
                             break
 
@@ -814,6 +974,7 @@ def main():
                         break
 
                 if not confirm_button:
+
                     print("⚠️ 未找到明确的续期确认按钮")
 
                     diagnose_billing_page(sb)
@@ -828,11 +989,13 @@ def main():
 
                     return
 
-                print("🔄 点击续期确认按钮...")
+                print("🔄 点击续期确认按钮")
+
                 confirm_button.click()
 
             except Exception as e:
-                print("❌ 续期确认操作失败:", e)
+
+                print("❌ 续期确认操作失败:", str(e))
 
                 send_telegram_message(
                     format_notification(
@@ -845,7 +1008,7 @@ def main():
                 return
 
             # ------------------------------------------------
-            # 检查续期结果
+            # 检查结果
             # ------------------------------------------------
 
             verify_renewal(sb, current_expiry)
@@ -854,20 +1017,20 @@ def main():
 
     except Exception as e:
 
-        print(
-            f"\n❌ 程序发生异常: {type(e).__name__}: {str(e)[:300]}"
-        )
+        error_message = f"{type(e).__name__}: {str(e)[:200]}"
+
+        print("\n❌ 程序发生异常:", error_message)
 
         send_telegram_message(
             format_notification(
                 "❌ 脚本运行异常",
-                error=f"{type(e).__name__}: {str(e)[:150]}"
+                error=error_message
             )
         )
 
 
 # ============================================================
-# 10. 程序入口
+# 11. 程序入口
 # ============================================================
 
 if __name__ == "__main__":
